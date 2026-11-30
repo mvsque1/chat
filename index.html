@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Private P2P Chat</title>
+<script src="https://unpkg.com"></script>
+<style>
+  :root {
+    --bg: #0e1621; --panel: #17212b; --my-msg: #2b5278;
+    --friend-msg: #182533; --text: #f5f5f5; --hint: #7f91a4; --accent: #5288c1;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  body { background: var(--bg); color: var(--text); height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
+  
+  /* Экран входа */
+  #setup { display: flex; flex-direction: column; gap: 12px; padding: 24px; margin: auto; width: 100%; max-width: 380px; background: var(--panel); border-radius: 12px; }
+  #setup h2 { font-size: 18px; text-align: center; margin-bottom: 4px; }
+  input, button { padding: 12px; border-radius: 8px; border: none; font-size: 15px; outline: none; }
+  input { background: var(--bg); color: var(--text); border: 1px solid #242f3d; }
+  button { background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; }
+  button:active { opacity: 0.85; }
+  .box { font-size: 13px; color: var(--hint); background: var(--bg); padding: 10px; border-radius: 8px; word-break: break-all; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .copy-btn { padding: 6px 10px; font-size: 12px; background: #242f3d; flex-shrink: 0; }
+
+  /* Экран чата */
+  #chat-screen { display: none; flex-direction: column; height: 100%; }
+  header { background: var(--panel); padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #0b111a; }
+  .status { font-size: 12px; color: #4ecc5e; }
+  .fingerprint { font-size: 18px; letter-spacing: 2px; background: var(--bg); padding: 4px 8px; border-radius: 6px; }
+  
+  #messages { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .msg { max-width: 82%; padding: 8px 12px; border-radius: 12px; font-size: 15px; line-height: 1.35; word-wrap: break-word; position: relative; }
+  .me { background: var(--my-msg); align-self: flex-end; border-bottom-right-radius: 4px; }
+  .friend { background: var(--friend-msg); align-self: flex-start; border-bottom-left-radius: 4px; }
+  .msg img { max-width: 100%; border-radius: 8px; display: block; margin-bottom: 6px; }
+  .dl-link { color: #6ab3f3; font-size: 13px; text-decoration: none; display: inline-block; margin-top: 2px; }
+  .meta { font-size: 11px; color: var(--hint); text-align: right; margin-top: 4px; }
+  
+  footer { background: var(--panel); padding: 8px 10px; display: flex; gap: 8px; align-items: center; padding-bottom: max(8px, env(safe-area-inset-bottom)); }
+  #msg-input { flex: 1; }
+  .icon-btn { background: transparent; font-size: 22px; padding: 6px 8px; color: var(--hint); }
+</style>
+</head>
+<body>
+
+<div id="setup">
+  <h2>Секретный чат</h2>
+  <div class="box">
+    <span>Твой ID: <b id="my-id" style="color:#fff">генерация...</b></span>
+    <button class="copy-btn" onclick="copyId()">Копия</button>
+  </div>
+  <input id="friend-id" placeholder="ID друга (вводит кто-то один)">
+  <input id="secret" type="password" placeholder="Общий секретный пароль">
+  <button onclick="startChat()">Подключиться</button>
+  <p id="setup-status" style="font-size:12px; color:var(--hint); text-align:center;"></p>
+</div>
+
+<div id="chat-screen">
+  <header>
+    <div>
+      <div style="font-weight:600; font-size:15px;">Защищенный канал</div>
+      <div class="status">● E2EE активен (оригиналы без сжатия)</div>
+    </div>
+    <div class="fingerprint" id="emoji-key" title="Сверьте эти эмодзи с другом"></div>
+  </header>
+  <div id="messages"></div>
+  <footer>
+    <input type="file" id="file-input" accept="image/*" style="display:none" onchange="sendFile(this.files[0])">
+    <button class="icon-btn" onclick="document.getElementById('file-input').click()">📎</button>
+    <input id="msg-input" placeholder="Сообщение..." onkeypress="if(event.key==='Enter') sendText()">
+    <button onclick="sendText()" style="padding: 10px 14px;">➤</button>
+  </footer>
+</div>
+
+<script>
+let peer = new Peer();
+let conn = null;
+let aesKey = null;
+let incomingChunks = {};
+
+peer.on('open', id => document.getElementById('my-id').innerText = id);
+
+peer.on('connection', c => {
+  conn = c;
+  const pass = document.getElementById('secret').value;
+  if (!pass) {
+    document.getElementById('setup-status').innerText = 'Друг стучится! Введи пароль и нажми Подключиться.';
+    return;
+  }
+  initSession(pass);
+});
+
+function copyId() {
+  navigator.clipboard.writeText(document.getElementById('my-id').innerText);
+}
+
+async function deriveKey(password) {
+  const enc = new TextEncoder();
+  const baseKey = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']);
+  aesKey = await crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt: enc.encode('tg-p2p-private-salt'), iterations: 100000, hash: 'SHA-256' },
+    baseKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
+  );
+  // Генерация эмодзи-кода проверки как в секретных чатах Telegram
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(password)));
+  const emojis = ['🐶','🦊','🐼','🦁','🐸','🐙','🦄','🐝','🦖','👽','🤖','🎃','🔥','⚡','💎','🛡️'];
+  document.getElementById('emoji-key').innerText = 
+    emojis[hash[0]%16] + emojis[hash[1]%16] + emojis[hash[2]%16] + emojis[hash[3]%16];
+}
+
+async function startChat() {
+  const pass = document.getElementById('secret').value;
+  const fId = document.getElementById('friend-id').value.trim();
+  if (!pass) return alert('Введите общий секретный пароль!');
+  document.getElementById('setup-status').innerText = 'Подключение...';
+  if (!conn && fId) conn = peer.connect(fId, { reliable: true });
+  if (conn) initSession(pass);
+}
+
+async function initSession(pass) {
+  await deriveKey(pass);
+  const activate = () => {
+    document.getElementById('setup').style.display = 'none';
+    document.getElementById('chat-screen').style.display = 'flex';
+  };
+  if (conn.open) activate();
+  conn.on('open', activate);
+  conn.on('data', handleData);
+}
+
+async function encryptBytes(bytes) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, bytes);
+  const out = new Uint8Array(12 + ct.byteLength);
+  out.set(iv, 0);
+  out.set(new Uint8Array(ct), 12);
+  return out.buffer;
+}
+
+async function decryptBytes(buffer) {
+  const data = new Uint8Array(buffer);
+  const iv = data.slice(0, 12);
+  const ct = data.slice(12);
+  return await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, aesKey, ct);
+}
+
+async function sendText() {
+  const inp = document.getElementById('msg-input');
+  const text = inp.value.trim();
+  if (!text || !conn) return;
+  const payload = await encryptBytes(new TextEncoder().encode(text));
+  conn.send({ t: 'txt', d: payload });
+  renderMsg(text, 'me');
+  inp.value = '';
+}
+
+// Отправка фото оригинальными байтами без Canvas-сжатия (разбивка по 64 КБ для стабильности)
+async function sendFile(file) {
+  if (!file || !conn) return;
+  const raw = await file.arrayBuffer();
+  const encrypted = await encryptBytes(raw);
+  const id = Date.now().toString();
+  const chunkSize = 64 * 1024;
+  const total = Math.ceil(encrypted.byteLength / chunkSize);
+
+  conn.send({ t: 'f-start', id, name: file.name, mime: file.type, total, size: file.size });
+  for (let i = 0; i < total; i++) {
+    const slice = encrypted.slice(i * chunkSize, (i + 1) * chunkSize);
+    conn.send({ t: 'f-chunk', id, slice });
+  }
+  conn.send({ t: 'f-end', id });
+  renderFile(new Blob([raw], { type: file.type }), file.name, 'me');
+  document.getElementById('file-input').value = '';
+}
+
+async function handleData(msg) {
+  try {
+    if (msg.t === 'txt') {
+      const dec = await decryptBytes(msg.d);
+      renderMsg(new TextDecoder().decode(dec), 'friend');
+    } else if (msg.t === 'f-start') {
+      incomingChunks[msg.id] = { meta: msg, parts: [] };
+    } else if (msg.t === 'f-chunk') {
+      incomingChunks[msg.id]?.parts.push(new Uint8Array(msg.slice));
+    } else if (msg.t === 'f-end') {
+      const item = incomingChunks[msg.id];
+      if (!item) return;
+      const size = item.parts.reduce((acc, p) => acc + p.byteLength, 0);
+      const full = new Uint8Array(size);
+      let offset = 0;
+      for (const p of item.parts) { full.set(p, offset); offset += p.byteLength; }
+      const dec = await decryptBytes(full.buffer);
+      renderFile(new Blob([dec], { type: item.meta.mime }), item.meta.name, 'friend');
+      delete incomingChunks[msg.id];
+    }
+  } catch (e) {
+    renderMsg('⚠️ Ошибка расшифровки (разные пароли)', 'friend');
+  }
+}
+
+function timeNow() {
+  return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function renderMsg(text, who) {
+  const box = document.getElementById('messages');
+  const div = document.createElement('div');
+  div.className = `msg ${who}`;
+  div.innerHTML = `<div></div><div class="meta">${timeNow()}</div>`;
+  div.firstChild.innerText = text;
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+}
+
+function renderFile(blob, name, who) {
+  const url = URL.createObjectURL(blob);
+  const mb = (blob.size / 1048576).toFixed(2);
+  const box = document.getElementById('messages');
+  const div = document.createElement('div');
+  div.className = `msg ${who}`;
+  div.innerHTML = `<img src="${url}"><a class="dl-link" href="${url}" download="${name}">⬇ Скачать оригинал (${mb} МБ)</a><div class="meta">${timeNow()}</div>`;
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+}
+</script>
+</body>
+</html>
